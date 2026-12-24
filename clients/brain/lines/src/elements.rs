@@ -38,6 +38,113 @@ pub const TEXT_KEYS: &[&str] = &[
 /// Password field roles (macOS AXSecureTextField, AT-SPI password text):
 /// listed by role and frame only.
 pub const SECURE_ROLES: &[&str] = &["AXSecureTextField", "password text", "password"];
+/// A filled card, code, identity or recovery field is a plain text field,
+/// so the secure-role rule does not cover it. Its name and frame stay, but
+/// its value never reaches the planner prompt or the state text, as
+/// Python's `sensitive_value`. Stems are squashed: case, spaces and
+/// punctuation are ignored.
+pub const SENSITIVE_VALUE_STEMS: &[&str] = &[
+    "cardnumber",
+    "creditcard",
+    "debitcard",
+    "cvv",
+    "cvc",
+    "securitycode",
+    "verificationcode",
+    "onetimecode",
+    "authenticationcode",
+    "socialsecurity",
+    "iban",
+    "routingnumber",
+    "sortcode",
+    "seedphrase",
+    "recoveryphrase",
+    "mnemonic",
+    "privatekey",
+    "apikey",
+    "secretkey",
+    "accesstoken",
+    "passportnumber",
+    "medicalrecordnumber",
+    "insuranceid",
+];
+const SENSITIVE_VALUE_WORDS: &[&str] = &["otp", "ssn"];
+const NAME_KEYS: &[&str] = &["title", "label", "placeholder", "id", "help", "ancestor", "dialog"];
+
+fn squash_name(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn card_shaped(value: &str) -> bool {
+    if !value.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-') {
+        return false;
+    }
+    let digits: Vec<u32> = value.chars().filter_map(|c| c.to_digit(10)).collect();
+    if !(13..=19).contains(&digits.len()) {
+        return false;
+    }
+    let mut total = 0;
+    for (i, d) in digits.iter().rev().enumerate() {
+        let mut d = *d;
+        if i % 2 == 1 {
+            d = if d > 4 { d * 2 - 9 } else { d * 2 };
+        }
+        total += d;
+    }
+    total % 10 == 0
+}
+
+fn ssn_shaped(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('-').collect();
+    parts.len() == 3
+        && [3, 2, 4]
+            .iter()
+            .zip(&parts)
+            .all(|(n, p)| p.len() == *n && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn iban_shaped(value: &str) -> bool {
+    let compact: String = value
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_uppercase)
+        .collect();
+    compact.is_ascii()
+        && (15..=34).contains(&compact.len())
+        && compact[..2].chars().all(|c| c.is_ascii_alphabetic())
+        && compact[2..4].chars().all(|c| c.is_ascii_digit())
+        && compact[4..].chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Python's `sensitive_value`: a filled secret a plain field is holding.
+pub fn sensitive_value(el: &Map<String, Value>) -> bool {
+    let Some(value) = el.get("value").and_then(Value::as_str) else {
+        return false;
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if card_shaped(value) || ssn_shaped(value) || iban_shaped(value) {
+        return true;
+    }
+    NAME_KEYS.iter().any(|key| {
+        let Some(name) = el.get(*key).and_then(Value::as_str) else {
+            return false;
+        };
+        let words: Vec<String> = name.replace('_', " ").split_whitespace().map(squash_name).collect();
+        words.iter().any(|w| SENSITIVE_VALUE_WORDS.contains(&w.as_str()))
+            // A PIN field, not a "Pin to top" button holding a value.
+            || (words.len() <= 2 && words.iter().any(|w| w == "pin"))
+            || SENSITIVE_VALUE_STEMS
+                .iter()
+                .any(|stem| squash_name(name).contains(stem))
+    })
+}
+
 /// The open menu, popover, sheet or dialog an element sits in.
 pub const LAYERS: &[&str] = &["menu", "popover", "sheet", "dialog"];
 
@@ -235,6 +342,9 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
                 el.insert((*k).into(), Value::String(v));
             }
         }
+        if sensitive_value(&el) {
+            el.remove("value");
+        }
         if e.get("enabled") == Some(&Value::Bool(false)) {
             el.insert("enabled".into(), Value::Bool(false));
         }
@@ -378,6 +488,39 @@ mod tests {
             d.insert(k.into(), v);
             assert_eq!(parse_table(&d), Err(why), "{k}");
         }
+    }
+
+    #[test]
+    fn sensitive_filled_values_never_reach_the_table() {
+        for (title, value) in [
+            ("Card number", "4111 1111 1111 1111"),
+            ("Verification code", "123456"),
+            ("Social Security number", "123-45-6789"),
+            ("Number", "4111 1111 1111 1111"),
+        ] {
+            let t = parse_table(&obj(json!({
+                "table": "t1", "frame_seq": 3, "frame": [400, 300],
+                "elements": [
+                    {"n": 1, "role": "AXTextField", "title": title, "value": value,
+                     "x": 10, "y": 10, "w": 80, "h": 20},
+                ],
+            })))
+            .unwrap();
+            let el = t.get(1).unwrap();
+            assert_eq!(el["title"], title, "{title}");
+            assert!(!el.contains_key("value"), "{title}: {el:?}");
+            assert!(!t.lines("pixels", MAX_ELEMENTS).join(" ").contains(value), "{title}");
+            assert!(!t.state_text(40).contains(value), "{title}");
+        }
+        let t = parse_table(&obj(json!({
+            "table": "t1", "frame_seq": 3, "frame": [400, 300],
+            "elements": [
+                {"n": 1, "role": "AXTextField", "title": "Search", "value": "shoes",
+                 "x": 10, "y": 10, "w": 80, "h": 20},
+            ],
+        })))
+        .unwrap();
+        assert_eq!(t.get(1).unwrap()["value"], "shoes");
     }
 
     #[test]

@@ -42,7 +42,7 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..typed_text import remember as remember_typed
 from ..typed_text import scrub as scrub_typed
-from ..elements import ElementStore
+from ..elements import ElementStore, without_sensitive_value
 from ..types import Frame
 from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
@@ -1567,7 +1567,10 @@ class Session:
         self.ax_frame = reply.get("frame")
         if self.frame_guard is not None:
             self.frame_guard.learn(self.ax_frame, self.ax_windows)
-        return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+        # A filled card, code or identity field keeps its name and frame
+        # only, as in the element table: Live matching and choice questions
+        # never see its value.
+        return [without_sensitive_value(e) for e in reply.get("elements", []) if isinstance(e, dict)]
 
     async def refresh_guard(self):
         """Fetch window rects for the client's newest frame size; the guard

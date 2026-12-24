@@ -14,7 +14,7 @@ import pytest
 from freefall.brain.prompt import build_context, system_prompt
 from freefall.commands import Command, LineParser, Rejected, describe_command, parse_line
 from freefall.config import Config
-from freefall.elements import ElementStore, ElementTable, parse_table
+from freefall.elements import ElementStore, ElementTable, parse_table, without_sensitive_value
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
@@ -128,6 +128,36 @@ def test_table_privacy_and_validation():
             parse_table(bad)
     many = parse_table(dict(payload(), elements=[dict(FIELD, n=i) for i in range(1, 200)]))
     assert len(many) == 150 and many.truncated
+
+
+def test_sensitive_filled_values_never_reach_the_table():
+    # A filled card, code or identity field is a plain text field, so the
+    # password role rule does not cover it. Name and frame stay so the model
+    # can still act and the gate can still ask. The value does not.
+    cases = [
+        ("Card number", "4111 1111 1111 1111"),
+        ("cardNumber", "4111111111111111"),
+        ("CVV", "123"),
+        ("Verification code", "123456"),
+        ("One-time code", "123456"),
+        ("PIN", "1234"),
+        ("Social Security number", "123-45-6789"),
+        ("IBAN", "GB29 NWBK 6016 1331 9268 19"),
+        ("Seed phrase", "legal winner thank year wave sausage worth useful legal winner thank yellow"),
+        ("Medical record number", "MRN-123456"),
+        ("Number", "4111 1111 1111 1111"),  # card shape, whatever the name
+        ("Number", "123-45-6789"),  # SSN shape, whatever the name
+    ]
+    for title, value in cases:
+        el = dict(n=1, role="AXTextField", title=title, value=value, x=4, y=10, w=80, h=16)
+        t = table(el)
+        assert t.get(1)["title"] == title and "value" not in t.get(1), title
+        assert value not in " ".join(t.lines()) and value not in t.state_text(), title
+        assert "value" not in without_sensitive_value(el), title
+    # Ordinary filled fields keep their value: the planner needs it.
+    for title, value in [("Search", "shoes"), ("City", "Naperville"), ("Quantity", "3"), ("Pin to top", "yes")]:
+        el = dict(n=1, role="AXTextField", title=title, value=value, x=4, y=10, w=80, h=16)
+        assert table(el).get(1)["value"] == value, title
 
 
 def test_prompt_lists_elements_in_the_models_space():

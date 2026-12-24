@@ -35,6 +35,105 @@ PROMPT_VALUE_CHARS = 60
 # element without a name of its own; dialog: the title and text of the dialog,
 # sheet or alert around it. The safety gate reads all three.
 TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor", "dialog")
+
+# A filled card, code, identity or recovery field is a plain text field, so
+# the secure-role rule above does not cover it. Its name and frame stay, so
+# the model can still act on it and the gate can still ask, but its value
+# never reaches the planner prompt, the state text or a Live choice. The
+# stems are squashed (case, spaces and punctuation ignored) like the names
+# clients send: "Card number", "cardNumber" and "card-number" read alike.
+SENSITIVE_VALUE_STEMS = (
+    "cardnumber",
+    "creditcard",
+    "debitcard",
+    "cvv",
+    "cvc",
+    "securitycode",
+    "verificationcode",
+    "onetimecode",
+    "authenticationcode",
+    "socialsecurity",
+    "iban",
+    "routingnumber",
+    "sortcode",
+    "seedphrase",
+    "recoveryphrase",
+    "mnemonic",
+    "privatekey",
+    "apikey",
+    "secretkey",
+    "accesstoken",
+    "passportnumber",
+    "medicalrecordnumber",
+    "insuranceid",
+)
+SENSITIVE_VALUE_WORDS = {"otp", "ssn"}
+_NAME_KEYS = ("title", "label", "placeholder", "id", "help", "ancestor", "dialog")
+
+
+def _squash(text: object) -> str:
+    return "".join(ch.lower() for ch in text if ch.isalnum()) if isinstance(text, str) else ""
+
+
+def _card_shaped(value: str) -> bool:
+    digits = "".join(ch for ch in value if ch.isdigit())
+    if not 13 <= len(digits) <= 19 or any(ch not in "0123456789 -" for ch in value):
+        return False
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if i % 2:
+            d = d * 2 - 9 if d > 4 else d * 2
+        total += d
+    return total % 10 == 0
+
+
+def _ssn_shaped(value: str) -> bool:
+    parts = value.split("-")
+    return len(parts) == 3 and [len(p) for p in parts] == [3, 2, 4] and all(p.isdigit() for p in parts)
+
+
+def _iban_shaped(value: str) -> bool:
+    compact = "".join(value.split()).upper()
+    return (
+        compact.isascii()
+        and 15 <= len(compact) <= 34
+        and compact[:2].isalpha()
+        and compact[2:4].isdigit()
+        and compact[4:].isalnum()
+    )
+
+
+def sensitive_value(el: dict) -> bool:
+    """True when `el`'s value is a filled secret a plain field is holding."""
+    value = el.get("value")
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if _card_shaped(value.strip()) or _ssn_shaped(value.strip()) or _iban_shaped(value.strip()):
+        return True
+    for key in _NAME_KEYS:
+        name = el.get(key)
+        if not isinstance(name, str):
+            continue
+        words = {"".join(ch.lower() for ch in w if ch.isalnum()) for w in name.replace("_", " ").split()}
+        if words & SENSITIVE_VALUE_WORDS:
+            return True
+        # A PIN field, not a "Pin to top" button that happens to hold a value.
+        if "pin" in words and len(words) <= 2:
+            return True
+        squashed = _squash(name)
+        if any(stem in squashed for stem in SENSITIVE_VALUE_STEMS):
+            return True
+    return False
+
+
+def without_sensitive_value(el: dict) -> dict:
+    """`el` with a sensitive filled value dropped, name and frame kept."""
+    if sensitive_value(el):
+        return {k: v for k, v in el.items() if k != "value"}
+    return dict(el)
+
+
 # layer: the open menu, popover, sheet or dialog an element sits in. The
 # client lists those elements first; the prompt marks them, so the model
 # targets what is on top instead of a control behind it with the same name.
@@ -182,6 +281,7 @@ def parse_table(data: dict) -> ElementTable:
             v = _clean_text(e.get(k))
             if v:
                 el[k] = v
+        el = without_sensitive_value(el)
         if e.get("enabled") is False:
             el["enabled"] = False
         if e.get("layer") in LAYERS:

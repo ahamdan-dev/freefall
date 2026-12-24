@@ -35,9 +35,21 @@ pub const TEXT_KEYS: &[&str] = &[
     "ancestor",
     "dialog",
 ];
-/// Password field roles (macOS AXSecureTextField, AT-SPI password text):
-/// listed by role and frame only.
-pub const SECURE_ROLES: &[&str] = &["AXSecureTextField", "password text", "password"];
+/// Whether a role names a secure or password field (macOS
+/// AXSecureTextField, AT-SPI password text, the Windows and Linux
+/// clients' "password"), with case and punctuation ignored, as Python's
+/// `secure_role`: such an element is listed by role and frame only, so a
+/// client that reports "Password" or "password-text" cannot carry a
+/// value into the planner prompt.
+pub fn secure_role(role: &str) -> bool {
+    let squashed: String = role
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    squashed.contains("secure") || squashed.contains("password")
+}
+
 /// The open menu, popover, sheet or dialog an element sits in.
 pub const LAYERS: &[&str] = &["menu", "popover", "sheet", "dialog"];
 
@@ -225,11 +237,10 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
         }
         // A password field is listed by role and frame only, so the gate can
         // name it; whatever text a client sent with it is dropped.
-        let keys: &[&str] = if SECURE_ROLES.contains(&role.as_str()) {
-            &[]
-        } else {
-            TEXT_KEYS
-        };
+        let secure = secure_role(&role)
+            || e.get("subrole").and_then(Value::as_str).is_some_and(secure_role)
+            || e.get("secure") == Some(&Value::Bool(true));
+        let keys: &[&str] = if secure { &[] } else { TEXT_KEYS };
         for k in keys {
             if let Some(v) = clean_text(e.get(*k)) {
                 el.insert((*k).into(), Value::String(v));
@@ -377,6 +388,31 @@ mod tests {
             let mut d = obj(ok.clone());
             d.insert(k.into(), v);
             assert_eq!(parse_table(&d), Err(why), "{k}");
+        }
+    }
+
+    #[test]
+    fn secure_role_spellings_never_carry_text_into_the_table() {
+        for role in [
+            "AXSecureTextField",
+            "password",
+            "Password",
+            "password-text",
+            "secure text field",
+        ] {
+            let t = parse_table(&obj(json!({
+                "table": "t1", "frame_seq": 3, "frame": [400, 300],
+                "elements": [
+                    {"n": 1, "role": role, "title": "Password", "value": "hunter2",
+                     "x": 10, "y": 10, "w": 80, "h": 20},
+                ],
+            })))
+            .unwrap();
+            let el = t.get(1).unwrap();
+            assert_eq!(el["role"], role, "{role}");
+            assert!(!el.contains_key("title") && !el.contains_key("value"), "{role}: {el:?}");
+            assert!(!t.lines("pixels", MAX_ELEMENTS).join(" ").contains("hunter2"), "{role}");
+            assert!(!t.state_text(40).contains("hunter2"), "{role}");
         }
     }
 

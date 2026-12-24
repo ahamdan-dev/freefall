@@ -24,9 +24,23 @@ from typing import Any
 
 from .commands import element_name, element_role, quote
 
-# Password field roles (macOS AXSecureTextField; "password" from the Windows
-# and Linux clients; AT-SPI's own name, password text).
-SECURE_ROLES = {"AXSecureTextField", "password text", "password"}
+# Password field role words (macOS AXSecureTextField; "password" from the
+# Windows and Linux clients; AT-SPI's own name, password text). The safety
+# gate reads any role naming one of these as a password field, so the
+# table drops text on the same spellings, with case and punctuation
+# ignored: a client that reports "Password" or "password-text" must not
+# carry a value into the planner prompt.
+SECURE_ROLE_WORDS = ("secure", "password")
+
+
+def secure_role(role: object) -> bool:
+    """True when an accessibility role names a secure or password field."""
+    if not isinstance(role, str):
+        return False
+    squashed = "".join(ch.lower() for ch in role if ch.isalnum())
+    return any(word in squashed for word in SECURE_ROLE_WORDS)
+
+
 MAX_ELEMENTS = 150  # what the prompt may carry; the client sends at most this many
 MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
 MAX_TEXT = 200
@@ -35,6 +49,21 @@ PROMPT_VALUE_CHARS = 60
 # element without a name of its own; dialog: the title and text of the dialog,
 # sheet or alert around it. The safety gate reads all three.
 TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor", "dialog")
+
+
+def without_secure_text(el: dict) -> dict:
+    """`el` with every text field dropped when it is a secure field.
+
+    Element tables already drop that text in `parse_table`. An `ax.query`
+    result reaches Live matching and choice questions without passing
+    through the table, so it takes the same boundary here: role and frame
+    stay, the words a client sent with a password field do not.
+    """
+    if secure_role(el.get("role")) or secure_role(el.get("subrole")) or el.get("secure") is True:
+        return {k: v for k, v in el.items() if k not in TEXT_KEYS}
+    return dict(el)
+
+
 # layer: the open menu, popover, sheet or dialog an element sits in. The
 # client lists those elements first; the prompt marks them, so the model
 # targets what is on top instead of a control behind it with the same name.
@@ -178,7 +207,8 @@ def parse_table(data: dict) -> ElementTable:
         el: dict[str, Any] = {"role": role[:64], "x": x, "y": y, "w": ew, "h": eh}
         # A password field is listed by role and frame only, so the gate can
         # name it; whatever text a client sent with it is dropped.
-        for k in () if role in SECURE_ROLES else TEXT_KEYS:
+        secure = secure_role(role) or secure_role(e.get("subrole")) or e.get("secure") is True
+        for k in () if secure else TEXT_KEYS:
             v = _clean_text(e.get(k))
             if v:
                 el[k] = v

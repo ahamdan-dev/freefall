@@ -14,7 +14,7 @@ import pytest
 from freefall.brain.prompt import build_context, system_prompt
 from freefall.commands import Command, LineParser, Rejected, describe_command, parse_line
 from freefall.config import Config
-from freefall.elements import ElementStore, ElementTable, parse_table
+from freefall.elements import ElementStore, ElementTable, parse_table, without_secure_text
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
@@ -128,6 +128,41 @@ def test_table_privacy_and_validation():
             parse_table(bad)
     many = parse_table(dict(payload(), elements=[dict(FIELD, n=i) for i in range(1, 200)]))
     assert len(many) == 150 and many.truncated
+
+
+def test_secure_role_spellings_never_carry_text_into_the_table():
+    # The gate reads any role naming a secure or password field as one.
+    # The table must drop the text for the same spellings, not only the
+    # three exact role names the current clients send.
+    for role in ("AXSecureTextField", "password", "Password", "password-text", "secure text field"):
+        secret = dict(
+            n=1,
+            role=role,
+            title="Password",
+            label="Your password",
+            placeholder="hunter2 hint",
+            id="pw",
+            value="hunter2",
+            help="Account PIN",
+            ancestor="Sign in",
+            dialog="Sign in",
+            x=4,
+            y=10,
+            w=80,
+            h=16,
+        )
+        t = table(secret)
+        assert t.get(1) == dict(role=role, x=4, y=10, w=80, h=16), role
+        assert "hunter2" not in " ".join(t.lines()) and "hunter2" not in t.state_text(), role
+    by_subrole = table(
+        dict(n=1, role="field", subrole="AXSecureTextField", title="Password", value="hunter2", x=4, y=10, w=80, h=16)
+    )
+    assert by_subrole.get(1) == dict(role="field", x=4, y=10, w=80, h=16)
+    # ax.query results take the same boundary before Live matching or a
+    # choice question can quote a value to the decider.
+    raw = dict(role="field", subrole="AXSecureTextField", title="Password", value="hunter2", x=4, y=10, w=80, h=16)
+    assert without_secure_text(raw) == dict(role="field", subrole="AXSecureTextField", x=4, y=10, w=80, h=16)
+    assert "value" not in without_secure_text(dict(raw, role="field", subrole="", secure=True))
 
 
 def test_prompt_lists_elements_in_the_models_space():

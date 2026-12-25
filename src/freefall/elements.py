@@ -39,46 +39,69 @@ TEXT_KEYS = ("title", "label", "placeholder", "id", "value", "help", "ancestor",
 # A filled card, code, identity or recovery field is a plain text field, so
 # the secure-role rule above does not cover it. Its name and frame stay, so
 # the model can still act on it and the gate can still ask, but its value
-# never reaches the planner prompt, the state text or a Live choice. The
-# stems are squashed (case, spaces and punctuation ignored) like the names
-# clients send: "Card number", "cardNumber" and "card-number" read alike.
-SENSITIVE_VALUE_STEMS = (
+# never reaches the planner prompt, the state text or a Live choice.
+#
+# Only the element's own name counts (title, label, placeholder, id), or
+# its ancestor when it has no name of its own. Help and dialog text never
+# count: one payment sheet must not hide every field in it. Phrases match
+# squashed (case, spaces and punctuation ignored), so "Card number",
+# "cardNumber" and "card-number" read alike, but a phrase that merely
+# neighbours the field ("Name on credit card", "API key name", "Access
+# token expiry") keeps its value: those stems must end the name.
+SENSITIVE_VALUE_PHRASES = (
     "cardnumber",
-    "creditcard",
-    "debitcard",
-    "cvv",
-    "cvc",
     "securitycode",
     "verificationcode",
     "onetimecode",
     "authenticationcode",
     "socialsecurity",
-    "iban",
     "routingnumber",
     "sortcode",
     "seedphrase",
     "recoveryphrase",
-    "mnemonic",
     "privatekey",
-    "apikey",
     "secretkey",
-    "accesstoken",
-    "passportnumber",
     "medicalrecordnumber",
     "insuranceid",
+    "accountnumber",
 )
-SENSITIVE_VALUE_WORDS = {"otp", "ssn"}
-_NAME_KEYS = ("title", "label", "placeholder", "id", "help", "ancestor", "dialog")
+SENSITIVE_VALUE_ENDINGS = (
+    "creditcard",
+    "debitcard",
+    "apikey",
+    "accesstoken",
+    "passportnumber",
+)
+SENSITIVE_VALUE_WORDS = {"otp", "ssn", "cvv", "cvc", "iban", "authenticator", "2fa", "dob"}
+ORDINARY_NUMBER_WORDS = {
+    "order", "tracking", "phone", "imei", "barcode", "isbn", "ean",
+    "timestamp", "serial", "reference", "invoice", "confirmation", "booking",
+}
+_OWN_NAME_KEYS = ("title", "label", "placeholder", "id")
 
 
 def _squash(text: object) -> str:
     return "".join(ch.lower() for ch in text if ch.isalnum()) if isinstance(text, str) else ""
 
 
-def _card_shaped(value: str) -> bool:
-    digits = "".join(ch for ch in value if ch.isdigit())
-    if not 13 <= len(digits) <= 19 or any(ch not in "0123456789 -" for ch in value):
-        return False
+def _words(name: str) -> list[str]:
+    words, cur = [], ""
+    for ch in name:
+        if not ch.isalnum():
+            if cur:
+                words.append(cur.lower())
+                cur = ""
+        elif cur and cur[-1].islower() and ch.isupper():
+            words.append(cur.lower())
+            cur = ch
+        else:
+            cur += ch
+    if cur:
+        words.append(cur.lower())
+    return words
+
+
+def _luhn(digits: str) -> bool:
     total = 0
     for i, ch in enumerate(reversed(digits)):
         d = int(ch)
@@ -88,47 +111,89 @@ def _card_shaped(value: str) -> bool:
     return total % 10 == 0
 
 
-def _ssn_shaped(value: str) -> bool:
-    parts = value.split("-")
-    return len(parts) == 3 and [len(p) for p in parts] == [3, 2, 4] and all(p.isdigit() for p in parts)
-
-
-def _iban_shaped(value: str) -> bool:
-    compact = "".join(value.split()).upper()
+def _card_brand(digits: str) -> bool:
+    n = len(digits)
+    p2, p3, p4, p6 = int(digits[:2]), int(digits[:3]), int(digits[:4]), int(digits[:6])
     return (
-        compact.isascii()
-        and 15 <= len(compact) <= 34
-        and compact[:2].isalpha()
-        and compact[2:4].isdigit()
-        and compact[4:].isalnum()
+        (digits[0] == "4" and n in (13, 16, 19))
+        or (51 <= p2 <= 55 or 2221 <= p4 <= 2720) and n == 16
+        or p2 in (34, 37) and n == 15
+        or (p4 == 6011 or p2 == 65 or 644 <= p3 <= 649 or 622126 <= p6 <= 622925) and n in (16, 19)
+        or (300 <= p3 <= 305 or p2 in (36, 38, 39)) and n in (14, 16)
+        or p2 == 35 and 16 <= n <= 19
+        or p2 == 62 and 16 <= n <= 19
+        or p4 in (5018, 5020, 5038, 5893, 6304, 6759, 6761, 6762, 6763) and 13 <= n <= 19
     )
 
 
-def sensitive_value(el: dict) -> bool:
-    """True when `el`'s value is a filled secret a plain field is holding."""
-    value = el.get("value")
-    if not isinstance(value, str) or not value.strip():
+def _card_shaped(value: str) -> bool:
+    digits = "".join(ch for ch in value if ch.isdigit())
+    return 13 <= len(digits) <= 19 and all(ch in "0123456789 -" for ch in value) and _card_brand(digits) and _luhn(digits)
+
+
+def _ssn_shaped(value: str) -> bool:
+    parts = value.split("-")
+    return len(parts) == 3 and [len(p) for p in parts] == [3, 2, 4] and all(p.isascii() and p.isdigit() for p in parts)
+
+
+def _iban_shaped(value: str) -> bool:
+    groups = value.split(" ")
+    if len(groups) > 1 and not all(len(g) == 4 for g in groups[:-1]) or not 1 <= len(groups[-1]) <= 4:
         return False
-    if _card_shaped(value.strip()) or _ssn_shaped(value.strip()) or _iban_shaped(value.strip()):
+    compact = "".join(groups).upper()
+    if not (compact.isascii() and compact.isalnum() and 15 <= len(compact) <= 34 and compact[:2].isalpha() and compact[2:4].isdigit()):
+        return False
+    rearranged = compact[4:] + compact[:4]
+    remainder = 0
+    for ch in rearranged:
+        n = int(ch) if ch.isdigit() else ord(ch) - 55
+        remainder = (remainder * (10 if n < 10 else 100) + n) % 97
+    return remainder == 1
+
+
+def _name_is_sensitive(words: list[str], squashed: str, value: str) -> bool:
+    if set(words) & SENSITIVE_VALUE_WORDS:
         return True
-    for key in _NAME_KEYS:
-        name = el.get(key)
-        if not isinstance(name, str):
-            continue
-        words = {"".join(ch.lower() for ch in w if ch.isalnum()) for w in name.replace("_", " ").split()}
-        if words & SENSITIVE_VALUE_WORDS:
-            return True
-        # A PIN field, not a "Pin to top" button that happens to hold a value.
-        if "pin" in words and len(words) <= 2:
-            return True
-        squashed = _squash(name)
-        if any(stem in squashed for stem in SENSITIVE_VALUE_STEMS):
-            return True
+    if any(phrase in squashed for phrase in SENSITIVE_VALUE_PHRASES):
+        return True
+    if any(squashed == ending or squashed.removesuffix(ending) in ("enter", "your", "enteryour", "the") for ending in SENSITIVE_VALUE_ENDINGS if squashed.endswith(ending)):
+        return True
+    pairs = list(zip(words, words[1:]))
+    if any(pair in pairs for pair in (("tax", "id"), ("national", "insurance"), ("date", "of"), ("two", "factor"))) and not (("date", "of") in pairs and "birth" not in words):
+        return True
+    if "license" in words and ("driver" in words or "drivers" in words or "driving" in words):
+        return True
+    if "mnemonic" in words and len(value.split()) >= 3:
+        return True
+    digits = value.replace(" ", "").replace("-", "")
+    short_code = digits.isascii() and digits.isdigit() and 4 <= len(digits) <= 8
+    if short_code and words in (["pin"], ["pin", "code"], ["pin", "number"], ["enter", "pin"]):
+        return True
+    if short_code and "code" in words and not set(words) & {"promo", "coupon", "area", "postal", "zip", "country", "discount"}:
+        return True
     return False
 
 
+def sensitive_value(el: dict) -> bool:
+    value = el.get("value")
+    if not isinstance(value, str) or not value.strip():
+        return False
+    value = value.strip()
+    names = [el[k] for k in _OWN_NAME_KEYS if isinstance(el.get(k), str) and el[k].strip()]
+    if not names and isinstance(el.get("ancestor"), str) and el["ancestor"].strip():
+        names = [el["ancestor"]]
+    named = [(_words(name), _squash(name)) for name in names]
+    if _ssn_shaped(value) or _iban_shaped(value):
+        return True
+    ordinary = any(set(words) & ORDINARY_NUMBER_WORDS for words, _ in named)
+    if not ordinary and _card_shaped(value):
+        return True
+    return any(_name_is_sensitive(words, squashed, value) for words, squashed in named)
+
+
 def without_sensitive_value(el: dict) -> dict:
-    """`el` with a sensitive filled value dropped, name and frame kept."""
+    if el.get("role") in SECURE_ROLES:
+        return {k: v for k, v in el.items() if k not in TEXT_KEYS}
     if sensitive_value(el):
         return {k: v for k, v in el.items() if k != "value"}
     return dict(el)

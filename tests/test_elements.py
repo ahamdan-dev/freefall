@@ -161,10 +161,13 @@ def test_sensitive_filled_values_never_reach_the_table():
 
 
 def test_sensitive_values_hide_secrets_not_ordinary_fields():
+    # Review fuzzing: the shape rules must not hide ordinary values, the
+    # name rule must not spread from dialog or help text to every field in
+    # a payment sheet, and common secret fields must not slip through.
     drop = [
-        ("Number", "378282246310005"),
-        ("Number", "6011111111111117"),
-        ("Number", "DE89 3704 0044 0532 0130 00"),
+        ("Number", "378282246310005"),  # Amex shape
+        ("Number", "6011111111111117"),  # Discover shape
+        ("Number", "DE89 3704 0044 0532 0130 00"),  # IBAN, mod-97 valid
         ("Code", "482913"),
         ("2FA code", "482913"),
         ("Enter the 6-digit code we sent you", "482913"),
@@ -177,13 +180,27 @@ def test_sensitive_values_hide_secrets_not_ordinary_fields():
         ("Credit card", "4111111111111111"),
         ("API key", "sk-live-abc"),
         ("Mnemonic", "legal winner thank year wave sausage"),
+        ("Account", "DE89370400440532013000"),  # IBAN without spaces
+        ("Card", "2200000000000004"),  # Mir
+        ("Card", "8100000000000002"),  # RuPay
+        ("Card", "5060990000000008"),  # Verve
+        ("Card", "9792000000000003"),  # Troy
+        ("Card", "6362970000000003"),  # Elo
+        ("Card", "6062820000000003"),  # Hipercard
+        ("Card", "5019000000000008"),  # Dankort
+        ("OpenAI API key", "sk-live-abc"),
+        ("Personal access token", "ghp_abc"),
+        ("CVV2", "123"),
+        ("CVC2", "123"),
+        ("PIN number", "1234"),
+        ("Your PIN", "1234"),
     ]
     keep = [
-        ("Search", "TV 55 inch samsung"),
+        ("Search", "TV 55 inch samsung"),  # IBAN-shaped free text, mod-97 fails
         ("Address", "CA 94105 San Francisco"),
         ("Address", "NY 10001 New York City"),
         ("Notes", "My 12 cats are lovely"),
-        ("Order", "6356266702752"),
+        ("Order", "6356266702752"),  # Luhn-valid, no card brand
         ("Order number", "733-8767917-1658561"),
         ("Timestamp", "1606231409593"),
         ("Barcode", "4061675269334"),
@@ -201,6 +218,7 @@ def test_sensitive_values_hide_secrets_not_ordinary_fields():
         ("Dropped pin", "Office"),
         ("PIN PIN PIN", "1234"),
         ("Promo code", "123456"),
+        ("Number", "١٢٣-٤٥-٦٧٨٩"),  # SSN shape needs ASCII digits
     ]
     for title, value in drop:
         el = dict(role="AXTextField", title=title, value=value)
@@ -208,16 +226,21 @@ def test_sensitive_values_hide_secrets_not_ordinary_fields():
     for title, value in keep:
         el = dict(role="AXTextField", title=title, value=value)
         assert without_sensitive_value(el)["value"] == value, title
+    # Dialog and help text never hide a neighbouring field; an ancestor
+    # counts only when the element has no name of its own.
     sheet = "Payment details. Enter your card number, CVV and billing address."
-    for extra in (
-        {"dialog": sheet},
-        {"help": "We never store your card number"},
-        {"ancestor": "Card number"},
-    ):
+    for extra in ({"dialog": sheet}, {"help": "We never store your card number"}, {"ancestor": "Card number"}):
         el = dict(role="AXTextField", title="Email", value="jane@example.com", **extra)
         assert without_sensitive_value(el)["value"] == "jane@example.com", extra
     el = dict(role="AXTextField", value="4111", ancestor="Card number")
     assert "value" not in without_sensitive_value(el)
+    # An ordinary-number heading does not turn the card rule off for an
+    # unnamed field under it; the skip reads only the element's own name.
+    el = dict(role="AXTextField", value="4111111111111111", ancestor="Booking details")
+    assert "value" not in without_sensitive_value(el)
+    el = dict(role="AXTextField", title="Booking reference", value="4111111111111111")
+    assert without_sensitive_value(el)["value"] == "4111111111111111"
+    # An ax.query result for a secure role loses every text key.
     el = dict(role="AXSecureTextField", title="Password", value="hunter2", x=4)
     assert without_sensitive_value(el) == {"role": "AXSecureTextField", "x": 4}
 

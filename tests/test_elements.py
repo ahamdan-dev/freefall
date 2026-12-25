@@ -160,6 +160,68 @@ def test_sensitive_filled_values_never_reach_the_table():
         assert table(el).get(1)["value"] == value, title
 
 
+def test_sensitive_values_hide_secrets_not_ordinary_fields():
+    drop = [
+        ("Number", "378282246310005"),
+        ("Number", "6011111111111117"),
+        ("Number", "DE89 3704 0044 0532 0130 00"),
+        ("Code", "482913"),
+        ("2FA code", "482913"),
+        ("Enter the 6-digit code we sent you", "482913"),
+        ("Authenticator", "482913"),
+        ("Account number", "12345678"),
+        ("Tax ID", "12-3456789"),
+        ("National insurance number", "QQ123456C"),
+        ("Driver's license", "D1234567"),
+        ("Date of birth", "1990-01-01"),
+        ("Credit card", "4111111111111111"),
+        ("API key", "sk-live-abc"),
+        ("Mnemonic", "legal winner thank year wave sausage"),
+    ]
+    keep = [
+        ("Search", "TV 55 inch samsung"),
+        ("Address", "CA 94105 San Francisco"),
+        ("Address", "NY 10001 New York City"),
+        ("Notes", "My 12 cats are lovely"),
+        ("Order", "6356266702752"),
+        ("Order number", "733-8767917-1658561"),
+        ("Timestamp", "1606231409593"),
+        ("Barcode", "4061675269334"),
+        ("Tracking", "1330 2094 2178 268"),
+        ("Phone", "0044 20 7946 0958"),
+        ("IMEI", "353095051716654"),
+        ("Name on credit card", "Jane Doe"),
+        ("Credit card nickname", "Travel"),
+        ("API key name", "prod"),
+        ("Access token expiry", "2027-01-01"),
+        ("Passport number expiry", "2030-01-01"),
+        ("Mnemonic", "Alt+F"),
+        ("Pin", "Office"),
+        ("Pin name", "Home"),
+        ("Dropped pin", "Office"),
+        ("PIN PIN PIN", "1234"),
+        ("Promo code", "123456"),
+    ]
+    for title, value in drop:
+        el = dict(role="AXTextField", title=title, value=value)
+        assert "value" not in without_sensitive_value(el), title
+    for title, value in keep:
+        el = dict(role="AXTextField", title=title, value=value)
+        assert without_sensitive_value(el)["value"] == value, title
+    sheet = "Payment details. Enter your card number, CVV and billing address."
+    for extra in (
+        {"dialog": sheet},
+        {"help": "We never store your card number"},
+        {"ancestor": "Card number"},
+    ):
+        el = dict(role="AXTextField", title="Email", value="jane@example.com", **extra)
+        assert without_sensitive_value(el)["value"] == "jane@example.com", extra
+    el = dict(role="AXTextField", value="4111", ancestor="Card number")
+    assert "value" not in without_sensitive_value(el)
+    el = dict(role="AXSecureTextField", title="Password", value="hunter2", x=4)
+    assert without_sensitive_value(el) == {"role": "AXSecureTextField", "x": 4}
+
+
 def test_prompt_lists_elements_in_the_models_space():
     t = table(FIELD, SEARCH, RESULT, dict(SEND, enabled=False))
     lines = t.lines()

@@ -38,88 +38,241 @@ pub const TEXT_KEYS: &[&str] = &[
 /// Password field roles (macOS AXSecureTextField, AT-SPI password text):
 /// listed by role and frame only.
 pub const SECURE_ROLES: &[&str] = &["AXSecureTextField", "password text", "password"];
-/// A filled card, code, identity or recovery field is a plain text field,
-/// so the secure-role rule does not cover it. Its name and frame stay, but
-/// its value never reaches the planner prompt or the state text, as
-/// Python's `sensitive_value`. Stems are squashed: case, spaces and
-/// punctuation are ignored.
-pub const SENSITIVE_VALUE_STEMS: &[&str] = &[
+/// A filled card, code, identity or recovery field: its value never
+/// reaches the prompt, even though the field itself may be named.
+/// Mirror of `sensitive_value` in `freefall/elements.py`: the element's
+/// own name decides, never the dialog or help text around it, and an
+/// ordinary number (an order, a barcode) is not a card.
+pub const SENSITIVE_VALUE_PHRASES: &[&str] = &[
     "cardnumber",
-    "creditcard",
-    "debitcard",
-    "cvv",
-    "cvc",
     "securitycode",
     "verificationcode",
     "onetimecode",
     "authenticationcode",
     "socialsecurity",
-    "iban",
     "routingnumber",
     "sortcode",
     "seedphrase",
     "recoveryphrase",
-    "mnemonic",
     "privatekey",
-    "apikey",
     "secretkey",
-    "accesstoken",
-    "passportnumber",
     "medicalrecordnumber",
     "insuranceid",
+    "accountnumber",
 ];
-const SENSITIVE_VALUE_WORDS: &[&str] = &["otp", "ssn"];
-const NAME_KEYS: &[&str] = &["title", "label", "placeholder", "id", "help", "ancestor", "dialog"];
+const SENSITIVE_VALUE_ENDINGS: &[&str] = &[
+    "creditcard",
+    "debitcard",
+    "apikey",
+    "accesstoken",
+    "passportnumber",
+];
+const SENSITIVE_VALUE_WORDS: &[&str] = &[
+    "otp",
+    "ssn",
+    "cvv",
+    "cvc",
+    "iban",
+    "authenticator",
+    "2fa",
+    "dob",
+];
+const ORDINARY_NUMBER_WORDS: &[&str] = &[
+    "order",
+    "tracking",
+    "phone",
+    "imei",
+    "barcode",
+    "isbn",
+    "ean",
+    "timestamp",
+    "serial",
+    "reference",
+    "invoice",
+    "confirmation",
+    "booking",
+];
+const OWN_NAME_KEYS: &[&str] = &["title", "label", "placeholder", "id"];
 
 fn squash_name(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+    lower(&text.chars().filter(|ch| ch.is_alphanumeric()).collect::<String>())
+}
+
+/// A name's words: split on punctuation and camelCase, lowercased.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in name.chars() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                words.push(lower(&current));
+                current.clear();
+            }
+        } else if current.chars().last().is_some_and(char::is_lowercase)
+            && ch.is_uppercase()
+        {
+            words.push(lower(&current));
+            current = ch.to_string();
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        words.push(lower(&current));
+    }
+    words
+}
+
+fn luhn(digits: &str) -> bool {
+    let mut total = 0;
+    for (index, ch) in digits.chars().rev().enumerate() {
+        let mut digit = ch.to_digit(10).unwrap_or(0);
+        if index % 2 == 1 {
+            digit *= 2;
+            if digit > 9 {
+                digit -= 9;
+            }
+        }
+        total += digit;
+    }
+    total % 10 == 0
+}
+
+fn card_brand(digits: &str) -> bool {
+    let count = digits.len();
+    let prefix = |len: usize| digits[..len].parse::<u32>().unwrap_or(0);
+    let (two, three, four, six) = (prefix(2), prefix(3), prefix(4), prefix(6));
+    (digits.starts_with('4') && [13, 16, 19].contains(&count))
+        || (((51..=55).contains(&two) || (2221..=2720).contains(&four)) && count == 16)
+        || ([34, 37].contains(&two) && count == 15)
+        || ((four == 6011
+            || two == 65
+            || (644..=649).contains(&three)
+            || (622126..=622925).contains(&six))
+            && [16, 19].contains(&count))
+        || (((300..=305).contains(&three) || [36, 38, 39].contains(&two))
+            && [14, 16].contains(&count))
+        || (two == 35 && (16..=19).contains(&count))
+        || (two == 62 && (16..=19).contains(&count))
+        || ([5018, 5020, 5038, 5893, 6304, 6759, 6761, 6762, 6763].contains(&four)
+            && (13..=19).contains(&count))
 }
 
 fn card_shaped(value: &str) -> bool {
-    if !value.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-') {
-        return false;
-    }
-    let digits: Vec<u32> = value.chars().filter_map(|c| c.to_digit(10)).collect();
-    if !(13..=19).contains(&digits.len()) {
-        return false;
-    }
-    let mut total = 0;
-    for (i, d) in digits.iter().rev().enumerate() {
-        let mut d = *d;
-        if i % 2 == 1 {
-            d = if d > 4 { d * 2 - 9 } else { d * 2 };
-        }
-        total += d;
-    }
-    total % 10 == 0
+    let digits: String = value.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    (13..=19).contains(&digits.len())
+        && value.chars().all(|ch| ch.is_ascii_digit() || ch == ' ' || ch == '-')
+        && card_brand(&digits)
+        && luhn(&digits)
 }
 
 fn ssn_shaped(value: &str) -> bool {
     let parts: Vec<&str> = value.split('-').collect();
     parts.len() == 3
-        && [3, 2, 4]
-            .iter()
-            .zip(&parts)
-            .all(|(n, p)| p.len() == *n && p.chars().all(|c| c.is_ascii_digit()))
+        && parts.iter().zip([3, 2, 4]).all(|(part, count)| {
+            part.len() == count && part.chars().all(|ch| ch.is_ascii_digit())
+        })
 }
 
 fn iban_shaped(value: &str) -> bool {
-    let compact: String = value
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_uppercase)
-        .collect();
-    compact.is_ascii()
+    let groups: Vec<&str> = value.split(' ').collect();
+    if (groups.len() > 1
+        && groups[..groups.len() - 1]
+            .iter()
+            .any(|group| group.len() != 4))
+        || !(1..=4).contains(&groups[groups.len() - 1].len())
+    {
+        return false;
+    }
+    let compact = groups.concat().to_uppercase();
+    if !(compact.is_ascii()
+        && compact.chars().all(|ch| ch.is_ascii_alphanumeric())
         && (15..=34).contains(&compact.len())
-        && compact[..2].chars().all(|c| c.is_ascii_alphabetic())
-        && compact[2..4].chars().all(|c| c.is_ascii_digit())
-        && compact[4..].chars().all(|c| c.is_ascii_alphanumeric())
+        && compact[..2].chars().all(|ch| ch.is_ascii_alphabetic())
+        && compact[2..4].chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return false;
+    }
+    let rearranged = format!("{}{}", &compact[4..], &compact[..4]);
+    let mut remainder = 0;
+    for ch in rearranged.chars() {
+        let number = ch.to_digit(10).unwrap_or_else(|| ch as u32 - 55);
+        remainder = (remainder * if number < 10 { 10 } else { 100 } + number) % 97;
+    }
+    remainder == 1
 }
 
-/// Python's `sensitive_value`: a filled secret a plain field is holding.
+fn name_is_sensitive(words: &[String], squashed: &str, value: &str) -> bool {
+    if words
+        .iter()
+        .any(|word| SENSITIVE_VALUE_WORDS.contains(&word.as_str()))
+    {
+        return true;
+    }
+    if SENSITIVE_VALUE_PHRASES
+        .iter()
+        .any(|phrase| squashed.contains(*phrase))
+    {
+        return true;
+    }
+    if SENSITIVE_VALUE_ENDINGS.iter().any(|ending| {
+        squashed == *ending
+            || squashed.strip_suffix(*ending).is_some_and(|prefix| {
+                ["enter", "your", "enteryour", "the"].contains(&prefix)
+            })
+    }) {
+        return true;
+    }
+    let pairs: Vec<(&str, &str)> = words
+        .windows(2)
+        .map(|pair| (pair[0].as_str(), pair[1].as_str()))
+        .collect();
+    if [
+        ("tax", "id"),
+        ("national", "insurance"),
+        ("date", "of"),
+        ("two", "factor"),
+    ]
+    .iter()
+    .any(|pair| pairs.contains(pair))
+        && !(pairs.contains(&("date", "of")) && !words.iter().any(|word| word == "birth"))
+    {
+        return true;
+    }
+    if words.iter().any(|word| word == "license")
+        && words
+            .iter()
+            .any(|word| ["driver", "drivers", "driving"].contains(&word.as_str()))
+    {
+        return true;
+    }
+    if words.iter().any(|word| word == "mnemonic") && value.split_whitespace().count() >= 3 {
+        return true;
+    }
+    let digits: String = value
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '-'))
+        .collect();
+    let short_code = (4..=8).contains(&digits.len())
+        && digits.chars().all(|ch| ch.is_ascii_digit());
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    if short_code
+        && (word_refs == ["pin"]
+            || word_refs == ["pin", "code"]
+            || word_refs == ["enter", "pin"]
+            || word_refs == ["your", "pin"])
+    {
+        return true;
+    }
+    short_code
+        && words.iter().any(|word| word == "code")
+        && !words.iter().any(|word| {
+            ["promo", "coupon", "area", "postal", "zip", "country", "discount"]
+                .contains(&word.as_str())
+        })
+}
+
+/// Whether this element's value is a filled secret that must be dropped.
 pub fn sensitive_value(el: &Map<String, Value>) -> bool {
     let Some(value) = el.get("value").and_then(Value::as_str) else {
         return false;
@@ -128,21 +281,38 @@ pub fn sensitive_value(el: &Map<String, Value>) -> bool {
     if value.is_empty() {
         return false;
     }
-    if card_shaped(value) || ssn_shaped(value) || iban_shaped(value) {
+    let mut names: Vec<&str> = OWN_NAME_KEYS
+        .iter()
+        .filter_map(|key| el.get(*key).and_then(Value::as_str))
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    if names.is_empty() {
+        if let Some(ancestor) = el
+            .get("ancestor")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        {
+            names.push(ancestor);
+        }
+    }
+    let named: Vec<(Vec<String>, String)> = names
+        .iter()
+        .map(|name| (name_words(name), squash_name(name)))
+        .collect();
+    if ssn_shaped(value) || iban_shaped(value) {
         return true;
     }
-    NAME_KEYS.iter().any(|key| {
-        let Some(name) = el.get(*key).and_then(Value::as_str) else {
-            return false;
-        };
-        let words: Vec<String> = name.replace('_', " ").split_whitespace().map(squash_name).collect();
-        words.iter().any(|w| SENSITIVE_VALUE_WORDS.contains(&w.as_str()))
-            // A PIN field, not a "Pin to top" button holding a value.
-            || (words.len() <= 2 && words.iter().any(|w| w == "pin"))
-            || SENSITIVE_VALUE_STEMS
-                .iter()
-                .any(|stem| squash_name(name).contains(stem))
-    })
+    let ordinary = named.iter().any(|(words, _)| {
+        words
+            .iter()
+            .any(|word| ORDINARY_NUMBER_WORDS.contains(&word.as_str()))
+    });
+    if !ordinary && card_shaped(value) {
+        return true;
+    }
+    named
+        .iter()
+        .any(|(words, squashed)| name_is_sensitive(words, squashed, value))
 }
 
 /// The open menu, popover, sheet or dialog an element sits in.
@@ -524,7 +694,69 @@ mod tests {
     }
 
     #[test]
-    fn roles_lower_like_python() {
+    fn sensitive_values_hide_secrets_not_ordinary_fields() {
+        let field = |title: &str, value: &str| {
+            obj(json!({"title": title, "value": value}))
+        };
+        for (title, value) in [
+            ("Number", "378282246310005"),
+            ("Number", "DE89 3704 0044 0532 0130 00"),
+            ("Code", "482913"),
+            ("2FA", "482913"),
+            ("Enter 6-digit code", "482913"),
+            ("Authenticator", "482913"),
+            ("Account number", "123456789"),
+            ("Tax ID", "12-3456789"),
+            ("National insurance", "QQ123456C"),
+            ("Driver's license", "D1234567"),
+            ("Date of birth", "1990-01-02"),
+            ("Credit card", "4111 1111 1111 1111"),
+            ("API key", "sk-live-123456"),
+            ("Mnemonic", "alpha bravo charlie delta echo"),
+        ] {
+            assert!(sensitive_value(&field(title, value)), "{title}: {value}");
+        }
+
+        for (title, value) in [
+            ("Search", "TV55"),
+            ("Address", "CA94105"),
+            ("Notes", "cats"),
+            ("Order number", "4111 1111 1111 1111"),
+            ("Timestamp", "4111 1111 1111 1111"),
+            ("Barcode", "4111 1111 1111 1111"),
+            ("Tracking number", "4111 1111 1111 1111"),
+            ("IMEI", "4111 1111 1111 1111"),
+            ("Name on credit card", "Abe Hamdan"),
+            ("Credit card nickname", "Travel card"),
+            ("API key name", "Production"),
+            ("Access token expiry", "2027-01-01"),
+            ("Mnemonic", "Alt+F"),
+            ("Pin", "Office"),
+            ("Pin name", "Office"),
+            ("PIN PIN PIN", "1234"),
+            ("Promo code", "482913"),
+            ("Number", "١٢٣-٤٥-٦٧٨٩"),
+        ] {
+            assert!(!sensitive_value(&field(title, value)), "{title}: {value}");
+        }
+
+        let email = obj(json!({
+            "title": "Email",
+            "value": "abe@example.com",
+            "dialog": "Credit card payment",
+            "help": "Enter your card number",
+        }));
+        assert!(!sensitive_value(&email));
+
+        let unnamed = obj(json!({
+            "value": "4111",
+            "ancestor": "Card number",
+        }));
+        assert!(sensitive_value(&unnamed));
+    }
+
+        #[test]
+        fn roles_lower_like_python() {
         // U+1C89 is a capital only since Unicode 16: Python 3.13 keeps it.
         let el = obj(json!({"role": "AX\u{1c89}Button"}));
         assert_eq!(element_role(&el), "\u{1c89}button");

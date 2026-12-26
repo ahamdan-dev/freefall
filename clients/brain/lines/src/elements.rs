@@ -41,15 +41,18 @@ pub const TEXT_KEYS: &[&str] = &[
 /// `secure_role`: such an element is listed by role and frame only, so a
 /// client that reports "Password" or "password-text" cannot carry a
 /// value into the planner prompt.
+pub const SECURE_ROLE_WORDS: &[&str] = &["secure", "password"];
 pub fn secure_role(role: &str) -> bool {
+    // ASCII only, matching Python: the two languages disagree on which
+    // non-ASCII characters count as alphanumeric (U+24B6 and kin), and a
+    // circled letter inside "password" must not split the word.
     let squashed: String = role
         .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
         .collect();
-    squashed.contains("secure") || squashed.contains("password")
+    SECURE_ROLE_WORDS.iter().any(|w| squashed.contains(w))
 }
-
 /// The open menu, popover, sheet or dialog an element sits in.
 pub const LAYERS: &[&str] = &["menu", "popover", "sheet", "dialog"];
 
@@ -246,6 +249,11 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
                 el.insert((*k).into(), Value::String(v));
             }
         }
+        if secure && !SECURE_ROLE_WORDS.iter().any(|w| lower(&role).contains(w)) {
+            // The text is gone, so the name no longer tells the gate this
+            // is a password field. Keep the marker: typing still asks.
+            el.insert("secure".into(), Value::Bool(true));
+        }
         if e.get("enabled") == Some(&Value::Bool(false)) {
             el.insert("enabled".into(), Value::Bool(false));
         }
@@ -399,6 +407,7 @@ mod tests {
             "Password",
             "password-text",
             "secure text field",
+            "pass\u{24b6}word",
         ] {
             let t = parse_table(&obj(json!({
                 "table": "t1", "frame_seq": 3, "frame": [400, 300],
@@ -414,6 +423,20 @@ mod tests {
             assert!(!t.lines("pixels", MAX_ELEMENTS).join(" ").contains("hunter2"), "{role}");
             assert!(!t.state_text(40).contains("hunter2"), "{role}");
         }
+        // Secure by subrole only: text drops, the secure marker stays so
+        // the gate still always asks before typing.
+        let t = parse_table(&obj(json!({
+            "table": "t1", "frame_seq": 3, "frame": [400, 300],
+            "elements": [
+                {"n": 1, "role": "field", "subrole": "AXSecureTextField",
+                 "title": "Password", "value": "hunter2",
+                 "x": 10, "y": 10, "w": 80, "h": 20},
+            ],
+        })))
+        .unwrap();
+        let el = t.get(1).unwrap();
+        assert_eq!(el["secure"], Value::Bool(true), "{el:?}");
+        assert!(!el.contains_key("title") && !el.contains_key("value"), "{el:?}");
     }
 
     #[test]

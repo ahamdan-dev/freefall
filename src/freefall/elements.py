@@ -37,7 +37,10 @@ def secure_role(role: object) -> bool:
     """True when an accessibility role names a secure or password field."""
     if not isinstance(role, str):
         return False
-    squashed = "".join(ch.lower() for ch in role if ch.isalnum())
+    # ASCII only, matching the Rust port: Python and Rust disagree on
+    # which non-ASCII characters count as alphanumeric (U+24B6 and kin),
+    # and a circled letter inside "password" must not split the word.
+    squashed = "".join(ch for ch in role.lower() if ch.isascii() and ch.isalnum())
     return any(word in squashed for word in SECURE_ROLE_WORDS)
 
 
@@ -60,7 +63,13 @@ def without_secure_text(el: dict) -> dict:
     stay, the words a client sent with a password field do not.
     """
     if secure_role(el.get("role")) or secure_role(el.get("subrole")) or el.get("secure") is True:
-        return {k: v for k, v in el.items() if k not in TEXT_KEYS}
+        out = {k: v for k, v in el.items() if k not in TEXT_KEYS}
+        # Keep the secure marker when the role alone would not tell the
+        # safety gate this is a password field, so it still always asks.
+        role = el.get("role")
+        if not (isinstance(role, str) and any(w in role.lower() for w in SECURE_ROLE_WORDS)):
+            out["secure"] = True
+        return out
     return dict(el)
 
 
@@ -212,6 +221,10 @@ def parse_table(data: dict) -> ElementTable:
             v = _clean_text(e.get(k))
             if v:
                 el[k] = v
+        if secure and not any(w in role.lower() for w in SECURE_ROLE_WORDS):
+            # The text is gone, so the name no longer tells the gate this
+            # is a password field. Keep the marker: typing still asks.
+            el["secure"] = True
         if e.get("enabled") is False:
             el["enabled"] = False
         if e.get("layer") in LAYERS:
